@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::PathBuf,
     sync::mpsc::{self, Receiver, Sender},
     thread,
@@ -24,7 +24,9 @@ use ratatui::{
 
 use crate::{
     catalog::{Catalog, CatalogLoad, Design, Source},
-    install, preview,
+    install, live,
+    mode::{self, Mode, Support},
+    preview,
 };
 
 type PreviewKey = (String, String);
@@ -62,9 +64,64 @@ struct PreviewJob {
 }
 
 enum Update {
-    Html(std::result::Result<PathBuf, String>),
+    Html(std::result::Result<String, String>),
+    Modes(String, std::result::Result<Support, String>),
     Catalog(std::result::Result<CatalogLoad, String>),
     Preview(PreviewKey, std::result::Result<String, String>),
+}
+
+struct HtmlJob {
+    key: PreviewKey,
+    mode: Mode,
+    contents: String,
+    retry: bool,
+}
+
+fn html_worker(
+    destination: PathBuf,
+    sender: Sender<Update>,
+    open: impl Fn(&str) -> Result<()> + Send + 'static,
+) -> Sender<HtmlJob> {
+    let (jobs, receiver) = mpsc::channel::<HtmlJob>();
+    thread::spawn(move || {
+        let mut server = None;
+        let mut attempted = false;
+        let mut opened = false;
+        while let Ok(mut job) = receiver.recv() {
+            for mut newer in receiver.try_iter() {
+                newer.retry |= job.retry;
+                job = newer;
+            }
+            let result = (|| -> Result<String> {
+                let html = preview::render_mode(&job.key.1, &job.contents, Some(job.mode));
+                preview::write_html(&destination, &html)?;
+                if server.is_none() {
+                    server = Some(live::Server::start()?);
+                }
+                let server = server.as_ref().expect("server started");
+                server.publish(html);
+                if !attempted || (job.retry && !opened) {
+                    attempted = true;
+                    open(server.url())?;
+                    opened = true;
+                }
+                Ok(if opened {
+                    format!(
+                        "Live HTML · {} · {} mode · follows selection",
+                        job.key.1,
+                        job.mode.name()
+                    )
+                } else {
+                    "HTML saved; browser unavailable · r to retry opening".into()
+                })
+            })()
+            .map_err(|error| format!("{error:#} · r to retry"));
+            if sender.send(Update::Html(result)).is_err() {
+                break;
+            }
+        }
+    });
+    jobs
 }
 
 pub struct App {
@@ -72,6 +129,12 @@ pub struct App {
     pub destination: PathBuf,
     catalog: Option<Catalog>,
     query: String,
+    mode: Mode,
+    modes: HashMap<String, Support>,
+    modes_requested: HashSet<String>,
+    modes_failed: HashSet<String>,
+    html_jobs: Option<Sender<HtmlJob>>,
+    html_requested: Option<(PreviewKey, Mode)>,
     searching: bool,
     focus: Focus,
     filtered: Vec<usize>,
@@ -112,12 +175,23 @@ impl App {
                 }
             }
         });
+        let html_jobs = Some(html_worker(
+            destination.with_file_name("preview.html"),
+            sender.clone(),
+            |url| preview::open_url(url),
+        ));
         let catalog = source.cached_catalog().map(|index| index.catalog);
         let mut app = Self {
             source,
             destination,
             catalog,
             query: String::new(),
+            mode: Mode::Dark,
+            modes: HashMap::new(),
+            modes_requested: HashSet::new(),
+            modes_failed: HashSet::new(),
+            html_jobs,
+            html_requested: None,
             searching: false,
             focus: Focus::Designs,
             filtered: Vec::new(),
@@ -135,6 +209,7 @@ impl App {
             confirming: false,
         };
         app.filter();
+        app.index_modes();
         app.request_preview();
         app.refresh(refresh);
         app
@@ -170,11 +245,98 @@ impl App {
         self.filtered = self
             .catalog
             .as_ref()
-            .map(|catalog| matching(&catalog.designs, &self.query))
+            .map(|catalog| {
+                matching(&catalog.designs, &self.query)
+                    .into_iter()
+                    .filter(|&index| {
+                        self.modes
+                            .get(&catalog.designs[index].blob)
+                            .is_some_and(|modes| modes.includes(self.mode))
+                    })
+                    .collect()
+            })
             .unwrap_or_default();
         self.selection
             .select((!self.filtered.is_empty()).then_some(0));
         self.scroll = 0;
+    }
+
+    fn index_modes(&mut self) {
+        let Some(catalog) = &self.catalog else { return };
+        let designs: Vec<_> = catalog
+            .designs
+            .iter()
+            .filter(|design| self.modes_requested.insert(design.blob.clone()))
+            .cloned()
+            .collect();
+        // A small bounded pool keeps first-run indexing responsive without a request burst.
+        for chunk in designs.chunks(designs.len().div_ceil(4).max(1)) {
+            let source = self.source.clone();
+            let sender = self.sender.clone();
+            let revision = catalog.revision.clone();
+            let chunk = chunk.to_vec();
+            thread::spawn(move || {
+                let mut uncached = Vec::new();
+                for design in chunk {
+                    if let Some(document) = source.cached_document(&design) {
+                        let _ =
+                            sender.send(Update::Modes(design.blob, Ok(mode::support(&document))));
+                    } else {
+                        uncached.push(design);
+                    }
+                }
+                for design in uncached {
+                    let result = source
+                        .document(&revision, &design)
+                        .map(|document| mode::support(&document))
+                        .map_err(|e| format!("{e:#}"));
+                    if sender.send(Update::Modes(design.blob, result)).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    }
+
+    fn refilter_preserving_selection(&mut self) {
+        let selected = self.selected().map(|design| design.slug.clone());
+        let scroll = self.scroll;
+        self.filter();
+        if let Some(slug) = selected
+            && let Some(position) = self.filtered.iter().position(|&index| {
+                self.catalog
+                    .as_ref()
+                    .is_some_and(|catalog| catalog.designs[index].slug == slug)
+            })
+        {
+            self.selection.select(Some(position));
+            self.scroll = scroll;
+        }
+        self.request_preview();
+    }
+
+    fn toggle_mode(&mut self) {
+        self.mode = self.mode.toggle();
+        self.pending_g = false;
+        self.refilter_preserving_selection();
+    }
+
+    fn sync_html(&mut self, retry: bool) {
+        let Some(key) = self.key() else { return };
+        if !retry && self.html_requested.as_ref() == Some(&(key.clone(), self.mode)) {
+            return;
+        }
+        let Some(Preview::Ready(contents)) = self.previews.get(&key) else {
+            return;
+        };
+        let Some(jobs) = &self.html_jobs else { return };
+        let _ = jobs.send(HtmlJob {
+            key: key.clone(),
+            mode: self.mode,
+            contents: contents.clone(),
+            retry,
+        });
+        self.html_requested = Some((key, self.mode));
     }
 
     fn request_preview(&mut self) {
@@ -185,6 +347,7 @@ impl App {
             self.previews.get(&key),
             Some(Preview::Ready(_) | Preview::Failed(_))
         ) {
+            self.sync_html(false);
             return;
         }
         let Some(design) = self.selected().cloned() else {
@@ -213,12 +376,23 @@ impl App {
 
     fn apply(&mut self, update: Update) {
         match update {
-            Update::Html(result) => match result {
-                Ok(path) => {
-                    self.status = format!("Opened {} in the right browser pane", path.display())
+            Update::Html(result) => {
+                // Automatic preview failures are non-modal; browsing and installation still work.
+                self.status = result.unwrap_or_else(|error| format!("HTML preview: {error}"));
+            }
+            Update::Modes(blob, result) => {
+                match result {
+                    Ok(support) => {
+                        self.modes.insert(blob, support);
+                    }
+                    Err(_) => {
+                        self.modes_failed.insert(blob);
+                    }
                 }
-                Err(error) => self.error = Some(error),
-            },
+                if !self.confirming {
+                    self.refilter_preserving_selection();
+                }
+            }
             Update::Catalog(result) => {
                 self.refreshing = false;
                 match result {
@@ -236,6 +410,7 @@ impl App {
                         {
                             self.selection.select(Some(position));
                         }
+                        self.index_modes();
                         self.request_preview();
                     }
                     Err(error) => self.status = format!("{error} · r to retry"),
@@ -249,34 +424,9 @@ impl App {
                         Err(error) => Preview::Failed(error),
                     },
                 );
+                self.sync_html(false);
             }
         }
-    }
-
-    fn html_preview(&mut self) {
-        let Some(key) = self.key() else {
-            return;
-        };
-        let Some(Preview::Ready(contents)) = self.previews.get(&key) else {
-            self.error = Some(
-                "Wait for the selected DESIGN.md to finish downloading, or press r to retry."
-                    .into(),
-            );
-            return;
-        };
-        let contents = contents.clone();
-        let destination = self.destination.with_file_name("preview.html");
-        let sender = self.sender.clone();
-        self.status = format!("Opening HTML preview for {}…", key.1);
-        thread::spawn(move || {
-            let result = (|| {
-                let path = preview::write(&destination, &key.1, &contents)?;
-                preview::open(&path)?;
-                Ok(path)
-            })()
-            .map_err(|error: color_eyre::Report| format!("{error:#}"));
-            let _ = sender.send(Update::Html(result));
-        });
     }
 
     fn install(&mut self, replace: bool) -> Option<String> {
@@ -358,8 +508,13 @@ impl App {
                                 self.searching = true;
                                 self.focus = Focus::Designs;
                             }
-                            KeyCode::Char('p') => self.html_preview(),
+                            KeyCode::Char('m') => self.toggle_mode(),
                             KeyCode::Char('r') => {
+                                for blob in self.modes_failed.drain() {
+                                    self.modes_requested.remove(&blob);
+                                }
+                                self.index_modes();
+                                self.sync_html(true);
                                 if let Some(key) = self.key()
                                     && matches!(self.previews.get(&key), Some(Preview::Failed(_)))
                                 {
@@ -513,20 +668,22 @@ impl App {
 
     fn view(&mut self, frame: &mut Frame) {
         let area = frame.area();
-        if area.width < 50 || area.height < 12 {
+        if area.width < 50 || area.height < 18 {
             frame.render_widget(
-                Paragraph::new("Enlarge terminal to at least 50 × 12.\nq / Ctrl-C to quit."),
+                Paragraph::new("Enlarge terminal to at least 50 × 18.\nq / Ctrl-C to quit."),
                 area,
             );
             return;
         }
-        let [header, target, search, body, status, help] = Layout::vertical([
+        let hints = key_hints(area.width, self.searching);
+        let [header, target, search, modes, body, status, help] = Layout::vertical([
             Constraint::Length(2),
             Constraint::Length(1),
             Constraint::Length(3),
+            Constraint::Length(1),
             Constraint::Min(1),
             Constraint::Length(2),
-            Constraint::Length(2),
+            Constraint::Length(hints.len() as u16),
         ])
         .areas(area);
         frame.render_widget(
@@ -561,8 +718,47 @@ impl App {
             ),
             search,
         );
-        let [list_area, preview_area] =
-            Layout::horizontal([Constraint::Percentage(28), Constraint::Fill(1)]).areas(body);
+        let total = self
+            .catalog
+            .as_ref()
+            .map_or(0, |catalog| catalog.designs.len());
+        let checked = self.catalog.as_ref().map_or(0, |catalog| {
+            catalog
+                .designs
+                .iter()
+                .filter(|design| {
+                    self.modes.contains_key(&design.blob)
+                        || self.modes_failed.contains(&design.blob)
+                })
+                .count()
+        });
+        frame.render_widget(
+            Line::from(vec![
+                " Mode  ".into(),
+                if self.mode == Mode::Dark {
+                    " Dark ".bold().black().on_cyan()
+                } else {
+                    " Dark ".dim()
+                },
+                " / ".dim(),
+                if self.mode == Mode::Light {
+                    " Light ".bold().black().on_cyan()
+                } else {
+                    " Light ".dim()
+                },
+                if area.width < 65 {
+                    format!("  · m · {checked}/{total}").dim()
+                } else {
+                    format!("  · m toggle · {checked}/{total} checked").dim()
+                },
+            ]),
+            modes,
+        );
+        let [list_area, preview_area] = Layout::horizontal([
+            Constraint::Length((area.width * 28 / 100).max(20)),
+            Constraint::Fill(1),
+        ])
+        .areas(body);
         self.preview_height = preview_area.height.saturating_sub(2);
         let items: Vec<_> = self
             .filtered
@@ -584,7 +780,7 @@ impl App {
             .highlight_symbol("›");
         frame.render_stateful_widget(list, list_area, &mut self.selection);
         let title = self.selected().map_or(" Preview ".into(), |design| {
-            format!(" {} · p HTML preview ", design.slug)
+            format!(" {} · live HTML ", design.slug)
         });
         let text = match self.key().and_then(|key| self.previews.get(&key)) {
             Some(Preview::Ready(contents)) => preview_text(contents),
@@ -593,7 +789,11 @@ impl App {
                 "{error}\n\nPress r to retry. Offline? Only previously downloaded designs are available."
             )),
             None if self.catalog.is_none() => Text::from("Loading designs from GitHub…"),
-            None => Text::from("No matching designs. Press / then Ctrl-U to clear the search."),
+            None => Text::from(if checked < total {
+                "Checking design modes… Matching designs appear as documents are read."
+            } else {
+                "No designs match this mode and search. Press m to switch modes, / then Ctrl-U to clear, or r to retry unavailable documents."
+            }),
         };
         frame.render_widget(
             Paragraph::new(text)
@@ -616,15 +816,7 @@ impl App {
             .wrap(Wrap { trim: false }),
             status,
         );
-        frame.render_widget(
-            Paragraph::new(if self.searching {
-                " ↑↓ select  Tab/←→ focus  Enter/Esc browse\n Ctrl-U clear  Ctrl-C quit"
-            } else {
-                " ↑↓/jk move  Tab/←→ focus  Ctrl-d/u scroll\n / search p HTML Enter install r reindex q quit"
-            })
-            .cyan(),
-            help,
-        );
+        frame.render_widget(Paragraph::new(hints), help);
         if self.confirming {
             popup(
                 frame,
@@ -641,6 +833,45 @@ impl App {
             );
         }
     }
+}
+
+/// Wrap whole hints, not individual words, with clear key/action contrast and spacing.
+fn key_hints(width: u16, searching: bool) -> Vec<Line<'static>> {
+    let hints: &[(&str, &str)] = if searching {
+        &[
+            ("↑ ↓", "Select"),
+            ("Tab / ← →", "Focus"),
+            ("Enter / Esc", "Browse"),
+            ("Ctrl-U", "Clear"),
+            ("Ctrl-C", "Quit"),
+        ]
+    } else {
+        &[
+            ("↑ ↓ / j k", "Move"),
+            ("Tab / ← →", "Focus"),
+            ("Ctrl-d / u", "Scroll"),
+            ("/", "Search"),
+            ("m", "Dark / light"),
+            ("Enter", "Install"),
+            ("r", "Reindex / retry"),
+            ("q", "Quit"),
+        ]
+    };
+    let mut rows = Vec::new();
+    let mut row = Line::from(" ");
+    for &(key, action) in hints {
+        let hint = Line::from(vec![
+            key.to_owned().bold().cyan(),
+            format!("  {action}   ").into(),
+        ]);
+        if row.width() + hint.width() > usize::from(width) && row.width() > 1 {
+            rows.push(row);
+            row = Line::from(" ");
+        }
+        row.spans.extend(hint.spans);
+    }
+    rows.push(row);
+    rows
 }
 
 fn matching(designs: &[Design], query: &str) -> Vec<usize> {
@@ -750,6 +981,35 @@ mod tests {
                 ],
             }),
             query: String::new(),
+            mode: Mode::Dark,
+            modes: [
+                (
+                    "b".repeat(40),
+                    Support {
+                        dark: true,
+                        light: true,
+                    },
+                ),
+                (
+                    "c".repeat(40),
+                    Support {
+                        dark: true,
+                        light: true,
+                    },
+                ),
+                (
+                    "d".repeat(40),
+                    Support {
+                        dark: true,
+                        light: true,
+                    },
+                ),
+            ]
+            .into(),
+            modes_requested: ["b".repeat(40), "c".repeat(40), "d".repeat(40)].into(),
+            modes_failed: HashSet::new(),
+            html_jobs: None,
+            html_requested: None,
             searching: false,
             focus: Focus::Designs,
             filtered: Vec::new(),
@@ -1002,36 +1262,150 @@ mod tests {
     }
 
     #[test]
-    fn focus_is_highlighted_and_scroll_hint_is_only_in_the_footer() {
+    fn html_worker_opens_once_and_restyles_same_server_even_on_reindex() {
+        use std::sync::{Arc, Mutex};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("preview.html");
+        let (sender, updates) = mpsc::channel();
+        let opened = Arc::new(Mutex::new(Vec::new()));
+        let calls = opened.clone();
+        let jobs = html_worker(path.clone(), sender, move |url| {
+            calls.lock().unwrap().push(url.to_owned());
+            Ok(())
+        });
+        for (slug, mode, retry) in [
+            ("one", Mode::Dark, false),
+            ("two", Mode::Light, false),
+            ("two", Mode::Light, true),
+        ] {
+            jobs.send(HtmlJob {
+                key: ("revision".into(), slug.into()),
+                mode,
+                contents: "---\ncolors:\n  canvas-dark: '#111'\n  canvas-light: '#fff'\n---".into(),
+                retry,
+            })
+            .unwrap();
+            assert!(matches!(
+                updates.recv_timeout(Duration::from_secs(3)).unwrap(),
+                Update::Html(Ok(_))
+            ));
+        }
+        let calls = opened.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        let page = reqwest::blocking::get(&calls[0]).unwrap().text().unwrap();
+        assert!(page.contains("two — Design preview"));
+        assert!(page.contains("--canvas: #fff"));
+        let saved = std::fs::read_to_string(path).unwrap();
+        assert!(saved.contains("two — Design preview"));
+        assert!(!saved.contains("<script"));
+    }
+
+    #[test]
+    fn html_launch_failure_is_only_retried_explicitly() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let (sender, updates) = mpsc::channel();
+        let opened = Arc::new(AtomicUsize::new(0));
+        let calls = opened.clone();
+        let jobs = html_worker(dir.path().join("preview.html"), sender, move |_| {
+            if calls.fetch_add(1, Ordering::Relaxed) == 0 {
+                color_eyre::eyre::bail!("browser unavailable")
+            }
+            Ok(())
+        });
+        for (index, retry) in [false, false, true, true].into_iter().enumerate() {
+            jobs.send(HtmlJob {
+                key: ("revision".into(), format!("design-{index}")),
+                mode: Mode::Dark,
+                contents: "# Test".into(),
+                retry,
+            })
+            .unwrap();
+            let update = updates.recv_timeout(Duration::from_secs(3)).unwrap();
+            if index == 0 {
+                assert!(matches!(update, Update::Html(Err(_))));
+            } else {
+                assert!(matches!(update, Update::Html(Ok(_))));
+            }
+        }
+        assert_eq!(opened.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn html_worker_never_opens_browser_when_user_html_would_be_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("preview.html");
+        std::fs::write(&path, "user page").unwrap();
+        let (sender, updates) = mpsc::channel();
+        let jobs = html_worker(path.clone(), sender, |_| panic!("must not open"));
+        jobs.send(HtmlJob {
+            key: ("revision".into(), "one".into()),
+            mode: Mode::Dark,
+            contents: "# Test".into(),
+            retry: false,
+        })
+        .unwrap();
+        assert!(matches!(
+            updates.recv_timeout(Duration::from_secs(3)).unwrap(),
+            Update::Html(Err(_))
+        ));
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "user page");
+    }
+
+    #[test]
+    fn hints_wrap_without_clipping_and_distinguish_keys_from_actions() {
+        for width in [50, 60, 80, 120] {
+            for searching in [false, true] {
+                let rows = key_hints(width, searching);
+                assert!(rows.iter().all(|row| row.width() <= usize::from(width)));
+                let text = rows
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                assert!(text.contains("Quit"));
+                assert!(text.contains("Focus"));
+                if !searching {
+                    assert!(text.contains("Dark / light"));
+                    assert!(text.contains("Install"));
+                    assert!(!text.contains("p HTML"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn narrow_layout_shows_all_hints_mode_count_and_focus_borders() {
         use ratatui::{Terminal, backend::TestBackend, style::Color};
         let mut app = test_app();
-        for width in [50, 80, 120] {
-            let mut terminal = Terminal::new(TestBackend::new(width, 24)).unwrap();
+        for (width, height) in [(50, 18), (50, 24), (80, 24), (120, 40)] {
             for focus in [Focus::Designs, Focus::Preview] {
                 app.focus = focus;
+                let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
                 terminal.draw(|frame| app.view(frame)).unwrap();
                 let buffer = terminal.backend().buffer();
-                let rows: Vec<String> = (0..24)
+                let rows: Vec<String> = (0..height)
                     .map(|y| (0..width).map(|x| buffer[(x, y)].symbol()).collect())
                     .collect();
-                assert!(!rows[..22].iter().any(|row| row.contains("Ctrl-d/u")));
-                assert!(rows[22].contains("Ctrl-d/u scroll"));
-                assert!(rows[22].contains("Tab/←→ focus"));
-                assert!(rows[23].contains("q quit"));
+                let help = rows[(height as usize - key_hints(width, false).len())..].join("\n");
+                assert!(help.contains("Dark / light"));
+                assert!(help.contains("Install"));
+                assert!(help.contains("Quit"));
+                assert!(rows[6].contains("2/2"));
+                let preview_x = (width * 28 / 100).max(20);
                 assert_eq!(
-                    buffer[(0, 6)].fg,
+                    buffer[(0, 7)].fg,
                     if focus == Focus::Designs {
                         Color::Cyan
                     } else {
                         Color::Reset
                     }
                 );
-                let preview_x =
-                    Layout::horizontal([Constraint::Percentage(28), Constraint::Fill(1)])
-                        .areas::<2>(Rect::new(0, 6, width, 14))[1]
-                        .x;
                 assert_eq!(
-                    buffer[(preview_x, 6)].fg,
+                    buffer[(preview_x, 7)].fg,
                     if focus == Focus::Preview {
                         Color::Cyan
                     } else {
@@ -1040,5 +1414,70 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn mode_filter_intersects_search_and_keeps_dual_mode_selection() {
+        let mut app = test_app();
+        app.modes.insert(
+            "b".repeat(40),
+            Support {
+                dark: false,
+                light: true,
+            },
+        );
+        app.filter();
+        assert_eq!(app.selected().unwrap().slug, "beta");
+        app.toggle_mode();
+        assert_eq!(app.mode, Mode::Light);
+        assert_eq!(app.filtered.len(), 2);
+        assert_eq!(app.selected().unwrap().slug, "beta");
+        app.query = "alpha".into();
+        app.filter();
+        assert_eq!(app.selected().unwrap().slug, "alpha");
+        app.toggle_mode();
+        assert!(app.selected().is_none());
+    }
+
+    #[test]
+    fn background_classification_preserves_selection_and_preview_scroll() {
+        let mut app = test_app();
+        app.move_selection(1);
+        app.scroll = 17;
+        app.apply(Update::Modes(
+            "b".repeat(40),
+            Ok(Support {
+                dark: false,
+                light: true,
+            }),
+        ));
+        assert_eq!(app.selected().unwrap().slug, "beta");
+        assert_eq!(app.scroll, 17);
+    }
+
+    #[test]
+    fn automatic_html_follows_only_current_ready_selection_and_mode() {
+        let mut app = test_app();
+        let (sender, receiver) = mpsc::channel();
+        app.html_jobs = Some(sender);
+        let alpha = app.key().unwrap();
+        app.move_selection(1);
+        let beta = app.key().unwrap();
+        app.apply(Update::Preview(alpha, Ok("# Alpha".into())));
+        assert!(
+            receiver.try_recv().is_err(),
+            "stale downloads must not restyle the browser"
+        );
+        app.apply(Update::Preview(beta.clone(), Ok("# Beta".into())));
+        let job = receiver.try_recv().unwrap();
+        assert_eq!(job.key, beta);
+        assert_eq!(job.mode, Mode::Dark);
+        app.request_preview();
+        assert!(
+            receiver.try_recv().is_err(),
+            "do not reopen on unchanged selection"
+        );
+        app.toggle_mode();
+        assert_eq!(receiver.try_recv().unwrap().mode, Mode::Light);
     }
 }

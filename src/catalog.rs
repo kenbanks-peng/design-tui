@@ -136,6 +136,10 @@ impl Source {
         })
     }
 
+    pub fn cached_document(&self, design: &Design) -> Option<String> {
+        self.cache.document(&design.blob)
+    }
+
     pub fn cached_catalog(&self) -> Option<Index> {
         self.cache.index()
     }

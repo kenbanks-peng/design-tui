@@ -2,6 +2,8 @@ mod app;
 mod cache;
 mod catalog;
 mod install;
+mod live;
+mod mode;
 mod preview;
 
 use std::io::{self, IsTerminal};
