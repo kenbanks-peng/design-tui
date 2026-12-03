@@ -48,6 +48,8 @@ pub struct App {
     filtered: Vec<usize>,
     selection: ListState,
     scroll: u16,
+    preview_height: u16,
+    pending_g: bool,
     previews: HashMap<PreviewKey, Preview>,
     updates: Receiver<Update>,
     sender: Sender<Update>,
@@ -91,6 +93,8 @@ impl App {
             filtered: Vec::new(),
             selection: ListState::default(),
             scroll: 0,
+            preview_height: 10,
+            pending_g: false,
             previews: HashMap::new(),
             updates,
             sender,
@@ -282,15 +286,12 @@ impl App {
                     } else if self.searching {
                         self.search_key(key);
                     } else {
+                        if self.navigation_key(key) {
+                            continue;
+                        }
                         match key.code {
                             KeyCode::Char('q') | KeyCode::Esc => return Ok(None),
                             KeyCode::Char('/') => self.searching = true,
-                            KeyCode::Char('j') | KeyCode::Down => self.move_selection(1),
-                            KeyCode::Char('k') | KeyCode::Up => self.move_selection(-1),
-                            KeyCode::Home => self.move_selection(isize::MIN),
-                            KeyCode::End => self.move_selection(isize::MAX),
-                            KeyCode::PageDown => self.scroll = self.scroll.saturating_add(10),
-                            KeyCode::PageUp => self.scroll = self.scroll.saturating_sub(10),
                             KeyCode::Char('r') => {
                                 if let Some(key) = self.key()
                                     && matches!(self.previews.get(&key), Some(Preview::Failed(_)))
@@ -313,6 +314,42 @@ impl App {
                 _ => {}
             }
         }
+    }
+
+    /// Vim-style list navigation and preview scrolling in browse mode.
+    fn navigation_key(&mut self, key: KeyEvent) -> bool {
+        let previous_g = std::mem::take(&mut self.pending_g);
+        if key.modifiers.contains(KeyModifiers::CONTROL) {
+            let half_page = (self.preview_height / 2).max(1);
+            let page = self.preview_height.max(1);
+            match key.code {
+                KeyCode::Char('d') => self.scroll = self.scroll.saturating_add(half_page),
+                KeyCode::Char('u') => self.scroll = self.scroll.saturating_sub(half_page),
+                KeyCode::Char('f') => self.scroll = self.scroll.saturating_add(page),
+                KeyCode::Char('b') => self.scroll = self.scroll.saturating_sub(page),
+                KeyCode::Char('e') => self.scroll = self.scroll.saturating_add(1),
+                KeyCode::Char('y') => self.scroll = self.scroll.saturating_sub(1),
+                _ => return false,
+            }
+            return true;
+        }
+        if key.modifiers.contains(KeyModifiers::ALT) {
+            return false;
+        }
+        match key.code {
+            KeyCode::Char('j') | KeyCode::Down => self.move_selection(1),
+            KeyCode::Char('k') | KeyCode::Up => self.move_selection(-1),
+            KeyCode::Char('g') => {
+                if previous_g {
+                    self.move_selection(isize::MIN);
+                } else {
+                    self.pending_g = true;
+                }
+            }
+            KeyCode::Char('G') => self.move_selection(isize::MAX),
+            _ => return false,
+        }
+        true
     }
 
     fn search_key(&mut self, key: KeyEvent) {
@@ -400,6 +437,7 @@ impl App {
         );
         let [list_area, preview_area] =
             Layout::horizontal([Constraint::Percentage(28), Constraint::Fill(1)]).areas(body);
+        self.preview_height = preview_area.height.saturating_sub(2);
         let items: Vec<_> = self
             .filtered
             .iter()
@@ -416,7 +454,7 @@ impl App {
             .highlight_symbol("›");
         frame.render_stateful_widget(list, list_area, &mut self.selection);
         let title = self.selected().map_or(" Preview ".into(), |design| {
-            format!(" {} · PgUp/PgDn ", design.slug)
+            format!(" {} · Ctrl-d/u scroll ", design.slug)
         });
         let text = match self.key().and_then(|key| self.previews.get(&key)) {
             Some(Preview::Ready(contents)) => preview_text(contents),
@@ -448,7 +486,7 @@ impl App {
             Paragraph::new(if self.searching {
                 " ↑↓ select   Enter/Esc browse   Ctrl-U clear   Ctrl-C quit"
             } else {
-                " ↑↓/jk select   / search   Enter install   r reindex   q quit"
+                " ↑↓/jk select  gg/G ends  ^d/^u scroll  / search  Enter install  r reindex  q quit"
             })
             .cyan(),
             help,
@@ -582,6 +620,8 @@ mod tests {
             filtered: Vec::new(),
             selection: ListState::default(),
             scroll: 0,
+            preview_height: 10,
+            pending_g: false,
             previews: HashMap::new(),
             updates,
             sender,
@@ -644,5 +684,94 @@ mod tests {
         terminal.draw(|frame| app.view(frame)).unwrap();
         app.error = Some("Could not save".into());
         terminal.draw(|frame| app.view(frame)).unwrap();
+    }
+    #[test]
+    fn vim_list_motions_and_gg_prefix_work() {
+        let mut app = test_app();
+        let key = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
+        assert!(app.navigation_key(key('j')));
+        assert_eq!(app.selected().unwrap().slug, "beta");
+        app.navigation_key(key('k'));
+        assert_eq!(app.selected().unwrap().slug, "alpha");
+        app.navigation_key(key('G'));
+        assert_eq!(app.selected().unwrap().slug, "beta");
+        app.navigation_key(key('g'));
+        assert_eq!(app.selected().unwrap().slug, "beta");
+        app.navigation_key(key('g'));
+        assert_eq!(app.selected().unwrap().slug, "alpha");
+        app.navigation_key(key('G'));
+        app.navigation_key(key('g'));
+        app.navigation_key(key('/'));
+        app.navigation_key(key('g'));
+        assert_eq!(
+            app.selected().unwrap().slug,
+            "beta",
+            "interrupted gg must not jump"
+        );
+        assert!(!app.navigation_key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE)));
+        assert!(!app.navigation_key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE)));
+    }
+
+    #[test]
+    fn vim_preview_scroll_uses_viewport_height_and_preserves_selection() {
+        let mut app = test_app();
+        app.preview_height = 20;
+        let ctrl = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
+        app.navigation_key(ctrl('d'));
+        assert_eq!(app.scroll, 10);
+        app.navigation_key(ctrl('f'));
+        assert_eq!(app.scroll, 30);
+        app.navigation_key(ctrl('e'));
+        assert_eq!(app.scroll, 31);
+        app.navigation_key(ctrl('y'));
+        assert_eq!(app.scroll, 30);
+        app.navigation_key(ctrl('u'));
+        assert_eq!(app.scroll, 20);
+        app.navigation_key(ctrl('b'));
+        assert_eq!(app.scroll, 0);
+        app.navigation_key(ctrl('u'));
+        assert_eq!(app.scroll, 0);
+        assert_eq!(app.selected().unwrap().slug, "alpha");
+        app.scroll = u16::MAX;
+        app.navigation_key(ctrl('d'));
+        assert_eq!(app.scroll, u16::MAX);
+        app.preview_height = 0;
+        app.scroll = 0;
+        app.navigation_key(ctrl('d'));
+        assert_eq!(app.scroll, 1);
+    }
+
+    #[test]
+    fn ctrl_u_still_clears_search_and_search_accepts_vim_letters() {
+        let mut app = test_app();
+        app.searching = true;
+        for c in "jkgG".chars() {
+            app.search_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        }
+        assert_eq!(app.query, "jkgG");
+        app.scroll = 20;
+        app.search_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        assert!(app.query.is_empty());
+        assert_eq!(app.scroll, 0);
+    }
+    #[test]
+    fn arrow_keys_navigate_in_browse_and_search_modes() {
+        let mut app = test_app();
+        let up = KeyEvent::new(KeyCode::Up, KeyModifiers::NONE);
+        let down = KeyEvent::new(KeyCode::Down, KeyModifiers::NONE);
+        assert!(app.navigation_key(up));
+        assert_eq!(app.selected().unwrap().slug, "alpha");
+        assert!(app.navigation_key(down));
+        assert_eq!(app.selected().unwrap().slug, "beta");
+        app.navigation_key(down);
+        assert_eq!(app.selected().unwrap().slug, "beta");
+        app.navigation_key(up);
+        assert_eq!(app.selected().unwrap().slug, "alpha");
+        app.searching = true;
+        app.search_key(down);
+        assert_eq!(app.selected().unwrap().slug, "beta");
+        app.search_key(up);
+        assert_eq!(app.selected().unwrap().slug, "alpha");
+        assert!(app.query.is_empty());
     }
 }
