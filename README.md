@@ -25,7 +25,9 @@ For development, use `cargo run`. To run from another directory without installi
 
 | Key | Action |
 | --- | --- |
-| `j` / `k` (or `↓` / `↑`) | Next / previous design |
+| `Tab` / `Shift-Tab` or `←` / `→` | Switch focus between designs and preview |
+| `j` / `k` (or `↓` / `↑`) | Move down / up in the focused pane |
+| Mouse wheel | Scroll the focused pane (regardless of pointer position) |
 | `/` | Search names (case-insensitive substring) |
 | `Ctrl-U` while searching | Clear the search |
 | `Enter` / `Esc` while searching | Return to browsing, keeping the filter |
@@ -37,7 +39,7 @@ For development, use `cargo run`. To run from another directory without installi
 | `r` | Reindex now and retry a failed preview |
 | `q` / `Esc` while browsing, or `Ctrl-C` anywhere | Quit without installing |
 
-Preview scrolling keeps the selected design unchanged; screen-sized steps adapt to the terminal height. Search accepts ordinary text, so Vim navigation applies only while browsing.
+The focused pane has a cyan border. Switching panes while searching returns to browsing, keeping the filter. Preview scrolling keeps the selected design unchanged; screen-sized steps adapt to the terminal height. Search accepts ordinary text, so Vim navigation applies only while browsing.
 
 An existing `DESIGN.md` requires confirmation (`y`); any other key cancels replacement. Symlinks and directories are never replaced. Writes are staged in the destination directory and published atomically. A new file appearing during installation is not silently overwritten.
 

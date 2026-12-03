@@ -7,7 +7,13 @@ use std::{
 };
 
 use color_eyre::eyre::Result;
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::{
+    event::{
+        self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
+        KeyModifiers, MouseEventKind,
+    },
+    execute,
+};
 use ratatui::{
     DefaultTerminal, Frame,
     layout::{Constraint, Layout, Rect},
@@ -22,6 +28,27 @@ use crate::{
 };
 
 type PreviewKey = (String, String);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Focus {
+    Designs,
+    Preview,
+}
+
+struct MouseCapture;
+
+impl MouseCapture {
+    fn enable() -> std::io::Result<Self> {
+        execute!(std::io::stdout(), EnableMouseCapture)?;
+        Ok(Self)
+    }
+}
+
+impl Drop for MouseCapture {
+    fn drop(&mut self) {
+        let _ = execute!(std::io::stdout(), DisableMouseCapture);
+    }
+}
 
 enum Preview {
     Loading,
@@ -45,6 +72,7 @@ pub struct App {
     catalog: Option<Catalog>,
     query: String,
     searching: bool,
+    focus: Focus,
     filtered: Vec<usize>,
     selection: ListState,
     scroll: u16,
@@ -90,6 +118,7 @@ impl App {
             catalog,
             query: String::new(),
             searching: false,
+            focus: Focus::Designs,
             filtered: Vec::new(),
             selection: ListState::default(),
             scroll: 0,
@@ -245,6 +274,7 @@ impl App {
     }
 
     pub fn run(&mut self, terminal: &mut DefaultTerminal) -> Result<Option<String>> {
+        let _mouse_capture = MouseCapture::enable()?;
         let mut dirty = true;
         loop {
             while let Ok(update) = self.updates.try_recv() {
@@ -291,7 +321,10 @@ impl App {
                         }
                         match key.code {
                             KeyCode::Char('q') | KeyCode::Esc => return Ok(None),
-                            KeyCode::Char('/') => self.searching = true,
+                            KeyCode::Char('/') => {
+                                self.searching = true;
+                                self.focus = Focus::Designs;
+                            }
                             KeyCode::Char('r') => {
                                 if let Some(key) = self.key()
                                     && matches!(self.previews.get(&key), Some(Preview::Failed(_)))
@@ -310,14 +343,62 @@ impl App {
                         }
                     }
                 }
+                Event::Mouse(mouse) => dirty |= self.mouse_scroll(mouse.kind),
                 Event::Resize(_, _) => dirty = true,
                 _ => {}
             }
         }
     }
 
-    /// Vim-style list navigation and preview scrolling in browse mode.
+    fn focus_key(&mut self, key: KeyEvent) -> bool {
+        if key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        {
+            return false;
+        }
+        self.focus = match key.code {
+            KeyCode::Tab | KeyCode::BackTab => match self.focus {
+                Focus::Designs => Focus::Preview,
+                Focus::Preview => Focus::Designs,
+            },
+            KeyCode::Left => Focus::Designs,
+            KeyCode::Right => Focus::Preview,
+            _ => return false,
+        };
+        self.pending_g = false;
+        self.searching = false;
+        true
+    }
+
+    fn move_focused(&mut self, delta: i16) {
+        match self.focus {
+            Focus::Designs => self.move_selection(isize::from(delta)),
+            Focus::Preview => {
+                self.scroll = self.scroll.saturating_add_signed(delta);
+            }
+        }
+    }
+
+    fn mouse_scroll(&mut self, kind: MouseEventKind) -> bool {
+        if self.confirming || self.error.is_some() {
+            return false;
+        }
+        let delta = match kind {
+            MouseEventKind::ScrollDown => 1,
+            MouseEventKind::ScrollUp => -1,
+            _ => return false,
+        };
+        self.pending_g = false;
+        self.move_focused(delta);
+        true
+    }
+
+    /// Focused-pane navigation and Vim-style preview scrolling in browse mode.
     fn navigation_key(&mut self, key: KeyEvent) -> bool {
+        if self.focus_key(key) {
+            return true;
+        }
         let previous_g = std::mem::take(&mut self.pending_g);
         if key.modifiers.contains(KeyModifiers::CONTROL) {
             let half_page = (self.preview_height / 2).max(1);
@@ -337,8 +418,8 @@ impl App {
             return false;
         }
         match key.code {
-            KeyCode::Char('j') | KeyCode::Down => self.move_selection(1),
-            KeyCode::Char('k') | KeyCode::Up => self.move_selection(-1),
+            KeyCode::Char('j') | KeyCode::Down => self.move_focused(1),
+            KeyCode::Char('k') | KeyCode::Up => self.move_focused(-1),
             KeyCode::Char('g') => {
                 if previous_g {
                     self.move_selection(isize::MIN);
@@ -353,6 +434,9 @@ impl App {
     }
 
     fn search_key(&mut self, key: KeyEvent) {
+        if self.focus_key(key) {
+            return;
+        }
         match key.code {
             KeyCode::Esc | KeyCode::Enter => {
                 self.searching = false;
@@ -385,6 +469,14 @@ impl App {
         self.request_preview();
     }
 
+    fn focus_style(&self, focus: Focus) -> Style {
+        if !self.searching && self.focus == focus {
+            Style::new().cyan()
+        } else {
+            Style::new().dim()
+        }
+    }
+
     fn view(&mut self, frame: &mut Frame) {
         let area = frame.area();
         if area.width < 50 || area.height < 12 {
@@ -400,7 +492,7 @@ impl App {
             Constraint::Length(3),
             Constraint::Min(1),
             Constraint::Length(2),
-            Constraint::Length(1),
+            Constraint::Length(2),
         ])
         .areas(area);
         frame.render_widget(
@@ -449,13 +541,17 @@ impl App {
             .as_ref()
             .map_or(0, |catalog| catalog.designs.len());
         let list = List::new(items)
-            .block(Block::bordered().title(format!(" Designs {}/{} ", self.filtered.len(), count)))
+            .block(
+                Block::bordered()
+                    .title(format!(" Designs {}/{} ", self.filtered.len(), count))
+                    .border_style(self.focus_style(Focus::Designs)),
+            )
             .highlight_style(Style::new().cyan().bold().reversed())
             .highlight_symbol("›");
         frame.render_stateful_widget(list, list_area, &mut self.selection);
-        let title = self.selected().map_or(" Preview ".into(), |design| {
-            format!(" {} · Ctrl-d/u scroll ", design.slug)
-        });
+        let title = self
+            .selected()
+            .map_or(" Preview ".into(), |design| format!(" {} ", design.slug));
         let text = match self.key().and_then(|key| self.previews.get(&key)) {
             Some(Preview::Ready(contents)) => preview_text(contents),
             Some(Preview::Loading) => Text::from("Downloading preview…"),
@@ -469,7 +565,11 @@ impl App {
             Paragraph::new(text)
                 .wrap(Wrap { trim: false })
                 .scroll((self.scroll, 0))
-                .block(Block::bordered().title(title)),
+                .block(
+                    Block::bordered()
+                        .title(title)
+                        .border_style(self.focus_style(Focus::Preview)),
+                ),
             preview_area,
         );
         frame.render_widget(
@@ -484,9 +584,9 @@ impl App {
         );
         frame.render_widget(
             Paragraph::new(if self.searching {
-                " ↑↓ select   Enter/Esc browse   Ctrl-U clear   Ctrl-C quit"
+                " ↑↓ select  Tab/←→ focus  Enter/Esc browse\n Ctrl-U clear  Ctrl-C quit"
             } else {
-                " ↑↓/jk select  gg/G ends  ^d/^u scroll  / search  Enter install  r reindex  q quit"
+                " ↑↓/jk move  Tab/←→ focus  Ctrl-d/u scroll\n gg/G ends / search Enter install r reindex q quit"
             })
             .cyan(),
             help,
@@ -617,6 +717,7 @@ mod tests {
             }),
             query: String::new(),
             searching: false,
+            focus: Focus::Designs,
             filtered: Vec::new(),
             selection: ListState::default(),
             scroll: 0,
@@ -773,5 +874,137 @@ mod tests {
         app.search_key(up);
         assert_eq!(app.selected().unwrap().slug, "alpha");
         assert!(app.query.is_empty());
+    }
+
+    #[test]
+    fn tab_and_horizontal_arrows_switch_focus_without_changing_selection() {
+        let mut app = test_app();
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        assert_eq!(app.focus, Focus::Designs);
+        app.pending_g = true;
+        for (code, expected) in [
+            (KeyCode::Tab, Focus::Preview),
+            (KeyCode::Tab, Focus::Designs),
+            (KeyCode::BackTab, Focus::Preview),
+            (KeyCode::Left, Focus::Designs),
+            (KeyCode::Left, Focus::Designs),
+            (KeyCode::Right, Focus::Preview),
+            (KeyCode::Right, Focus::Preview),
+        ] {
+            assert!(app.navigation_key(key(code)));
+            assert_eq!(app.focus, expected);
+            assert!(!app.pending_g);
+            assert_eq!(app.selected().unwrap().slug, "alpha");
+            assert_eq!(app.scroll, 0);
+        }
+    }
+
+    #[test]
+    fn focused_preview_receives_arrows_and_vim_steps_without_changing_design() {
+        let mut app = test_app();
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        app.navigation_key(key(KeyCode::Right));
+        for code in [KeyCode::Down, KeyCode::Char('j')] {
+            assert!(app.navigation_key(key(code)));
+        }
+        assert_eq!(app.scroll, 2);
+        for code in [KeyCode::Up, KeyCode::Char('k'), KeyCode::Up] {
+            assert!(app.navigation_key(key(code)));
+        }
+        assert_eq!(app.scroll, 0);
+        assert_eq!(app.selected().unwrap().slug, "alpha");
+        app.navigation_key(key(KeyCode::Left));
+        app.navigation_key(key(KeyCode::Down));
+        assert_eq!(app.selected().unwrap().slug, "beta");
+    }
+
+    #[test]
+    fn mouse_wheel_scrolls_only_the_focused_pane_and_respects_popups() {
+        let mut app = test_app();
+        assert!(app.mouse_scroll(MouseEventKind::ScrollDown));
+        assert_eq!(app.selected().unwrap().slug, "beta");
+        app.mouse_scroll(MouseEventKind::ScrollDown);
+        assert_eq!(app.selected().unwrap().slug, "beta");
+        assert_eq!(app.scroll, 0);
+        app.focus = Focus::Preview;
+        app.mouse_scroll(MouseEventKind::ScrollDown);
+        assert_eq!(app.scroll, 1);
+        assert_eq!(app.selected().unwrap().slug, "beta");
+        app.mouse_scroll(MouseEventKind::ScrollUp);
+        app.mouse_scroll(MouseEventKind::ScrollUp);
+        assert_eq!(app.scroll, 0);
+        app.scroll = u16::MAX;
+        app.mouse_scroll(MouseEventKind::ScrollDown);
+        assert_eq!(app.scroll, u16::MAX);
+        app.confirming = true;
+        assert!(!app.mouse_scroll(MouseEventKind::ScrollUp));
+        app.confirming = false;
+        app.error = Some("Cannot save".into());
+        assert!(!app.mouse_scroll(MouseEventKind::ScrollUp));
+        assert_eq!(app.scroll, u16::MAX);
+        app.error = None;
+        assert!(!app.mouse_scroll(MouseEventKind::Moved));
+        app.focus = Focus::Designs;
+        app.mouse_scroll(MouseEventKind::ScrollUp);
+        app.mouse_scroll(MouseEventKind::ScrollUp);
+        assert_eq!(app.selected().unwrap().slug, "alpha");
+    }
+
+    #[test]
+    fn switching_focus_from_search_keeps_the_filter_and_returns_to_browsing() {
+        let mut app = test_app();
+        app.searching = true;
+        app.search_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+        app.search_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+        assert!(!app.searching);
+        assert_eq!(app.focus, Focus::Preview);
+        assert_eq!(app.query, "a");
+        app.searching = true;
+        app.focus = Focus::Designs;
+        app.search_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert!(!app.searching);
+        assert_eq!(app.focus, Focus::Preview);
+        assert_eq!(app.query, "a");
+    }
+
+    #[test]
+    fn focus_is_highlighted_and_scroll_hint_is_only_in_the_footer() {
+        use ratatui::{Terminal, backend::TestBackend, style::Color};
+        let mut app = test_app();
+        for width in [50, 80, 120] {
+            let mut terminal = Terminal::new(TestBackend::new(width, 24)).unwrap();
+            for focus in [Focus::Designs, Focus::Preview] {
+                app.focus = focus;
+                terminal.draw(|frame| app.view(frame)).unwrap();
+                let buffer = terminal.backend().buffer();
+                let rows: Vec<String> = (0..24)
+                    .map(|y| (0..width).map(|x| buffer[(x, y)].symbol()).collect())
+                    .collect();
+                assert!(!rows[..22].iter().any(|row| row.contains("Ctrl-d/u")));
+                assert!(rows[22].contains("Ctrl-d/u scroll"));
+                assert!(rows[22].contains("Tab/←→ focus"));
+                assert!(rows[23].contains("q quit"));
+                assert_eq!(
+                    buffer[(0, 6)].fg,
+                    if focus == Focus::Designs {
+                        Color::Cyan
+                    } else {
+                        Color::Reset
+                    }
+                );
+                let preview_x =
+                    Layout::horizontal([Constraint::Percentage(28), Constraint::Fill(1)])
+                        .areas::<2>(Rect::new(0, 6, width, 14))[1]
+                        .x;
+                assert_eq!(
+                    buffer[(preview_x, 6)].fg,
+                    if focus == Focus::Preview {
+                        Color::Cyan
+                    } else {
+                        Color::Reset
+                    }
+                );
+            }
+        }
     }
 }
