@@ -24,7 +24,7 @@ use ratatui::{
 
 use crate::{
     catalog::{Catalog, CatalogLoad, Design, Source},
-    install,
+    install, preview,
 };
 
 type PreviewKey = (String, String);
@@ -62,6 +62,7 @@ struct PreviewJob {
 }
 
 enum Update {
+    Html(std::result::Result<PathBuf, String>),
     Catalog(std::result::Result<CatalogLoad, String>),
     Preview(PreviewKey, std::result::Result<String, String>),
 }
@@ -212,6 +213,12 @@ impl App {
 
     fn apply(&mut self, update: Update) {
         match update {
+            Update::Html(result) => match result {
+                Ok(path) => {
+                    self.status = format!("Opened {} in the right browser pane", path.display())
+                }
+                Err(error) => self.error = Some(error),
+            },
             Update::Catalog(result) => {
                 self.refreshing = false;
                 match result {
@@ -244,6 +251,32 @@ impl App {
                 );
             }
         }
+    }
+
+    fn html_preview(&mut self) {
+        let Some(key) = self.key() else {
+            return;
+        };
+        let Some(Preview::Ready(contents)) = self.previews.get(&key) else {
+            self.error = Some(
+                "Wait for the selected DESIGN.md to finish downloading, or press r to retry."
+                    .into(),
+            );
+            return;
+        };
+        let contents = contents.clone();
+        let destination = self.destination.with_file_name("preview.html");
+        let sender = self.sender.clone();
+        self.status = format!("Opening HTML preview for {}…", key.1);
+        thread::spawn(move || {
+            let result = (|| {
+                let path = preview::write(&destination, &key.1, &contents)?;
+                preview::open(&path)?;
+                Ok(path)
+            })()
+            .map_err(|error: color_eyre::Report| format!("{error:#}"));
+            let _ = sender.send(Update::Html(result));
+        });
     }
 
     fn install(&mut self, replace: bool) -> Option<String> {
@@ -325,6 +358,7 @@ impl App {
                                 self.searching = true;
                                 self.focus = Focus::Designs;
                             }
+                            KeyCode::Char('p') => self.html_preview(),
                             KeyCode::Char('r') => {
                                 if let Some(key) = self.key()
                                     && matches!(self.previews.get(&key), Some(Preview::Failed(_)))
@@ -549,9 +583,9 @@ impl App {
             .highlight_style(Style::new().cyan().bold().reversed())
             .highlight_symbol("›");
         frame.render_stateful_widget(list, list_area, &mut self.selection);
-        let title = self
-            .selected()
-            .map_or(" Preview ".into(), |design| format!(" {} ", design.slug));
+        let title = self.selected().map_or(" Preview ".into(), |design| {
+            format!(" {} · p HTML preview ", design.slug)
+        });
         let text = match self.key().and_then(|key| self.previews.get(&key)) {
             Some(Preview::Ready(contents)) => preview_text(contents),
             Some(Preview::Loading) => Text::from("Downloading preview…"),
@@ -586,7 +620,7 @@ impl App {
             Paragraph::new(if self.searching {
                 " ↑↓ select  Tab/←→ focus  Enter/Esc browse\n Ctrl-U clear  Ctrl-C quit"
             } else {
-                " ↑↓/jk move  Tab/←→ focus  Ctrl-d/u scroll\n gg/G ends / search Enter install r reindex q quit"
+                " ↑↓/jk move  Tab/←→ focus  Ctrl-d/u scroll\n / search p HTML Enter install r reindex q quit"
             })
             .cyan(),
             help,
@@ -601,7 +635,7 @@ impl App {
         } else if let Some(error) = &self.error {
             popup(
                 frame,
-                " Could not install ",
+                " Could not complete action ",
                 &format!("{error}\n\nPress any key to dismiss."),
                 true,
             );

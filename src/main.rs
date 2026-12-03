@@ -2,6 +2,7 @@ mod app;
 mod cache;
 mod catalog;
 mod install;
+mod preview;
 
 use std::io::{self, IsTerminal};
 
@@ -25,6 +26,9 @@ struct Args {
     /// Recheck GitHub now instead of using the 24-hour catalogue cache
     #[arg(long)]
     refresh: bool,
+    /// Generate preview.html and open it in a right-hand terminal-browser pane (no install)
+    #[arg(long, requires = "name", conflicts_with_all = ["list", "force"])]
+    preview: bool,
     /// Replace an existing regular DESIGN.md (direct install only)
     #[arg(long, requires = "name", conflicts_with = "list")]
     force: bool,
@@ -65,6 +69,17 @@ fn main() -> Result<()> {
                         "Unknown design '{name}'. Run `design --list` to see available names."
                     )
                 })?;
+            if args.preview {
+                let contents = source.document(&loaded.catalog.revision, design)?;
+                let path = preview::write(
+                    &destination.with_file_name("preview.html"),
+                    &design.slug,
+                    &contents,
+                )?;
+                println!("Preview saved → {}", path.display());
+                preview::open(&path)?;
+                return Ok(());
+            }
             if install::exists(&destination)? && !args.force {
                 bail!(
                     "{} already exists; use --force to replace it",
