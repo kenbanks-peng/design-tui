@@ -1,0 +1,14 @@
+[tasks.build]
+run = "cargo build --release"
+
+[tasks.deploy]
+depends = ["build"]
+run = '''
+set -eu
+mkdir -p ./bin
+tmp=$(mktemp ./bin/.design.XXXXXX)
+trap 'rm -f "$tmp"' EXIT HUP INT TERM
+cp ./target/release/design "$tmp"
+chmod 755 "$tmp"
+mv -f "$tmp" ./bin/design
+'''
